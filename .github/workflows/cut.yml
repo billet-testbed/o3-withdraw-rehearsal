@@ -1,0 +1,58 @@
+name: Cut a rehearsal release
+
+# Stands in for billet's Cut Release: it tags main and calls release.yml, whose release
+# job is the only one of its two that runs.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag to cut.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Tag main
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # TWO RELEASES AND NO MORE.
+          case "$TAG" in v1.0.0 | v1.1.0) ;; *) echo "only v1.0.0 and v1.1.0 are cut here" >&2; exit 1 ;; esac
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git tag -a "$TAG" -m "$TAG"
+          git push origin "refs/tags/$TAG"
+
+  release:
+    needs: cut
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ inputs.tag }}
+    permissions:
+      attestations: read
+      contents: write
+      id-token: write
+
+  after:
+    name: What follows a release still runs
+    needs: [cut, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "release.yml's skipped withdraw job did not stop this"

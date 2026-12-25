@@ -1,0 +1,1210 @@
+diff --git a/cmd/billet/status.go b/cmd/billet/status.go
+index 2c3a3828f..8946dc91a 100644
+--- a/cmd/billet/status.go
++++ b/cmd/billet/status.go
+@@ -34,6 +34,8 @@ func cmdStatus(ctx context.Context, env cli.Env, args []string) error {
+ 
+ 	a, db, closeDB, err := fleetops.ControlPlaneStores(ctx, *cfgPath)
+ 	if err != nil {
++		host.PrintNoFailover(ctx, env, cfg, err)
++
+ 		return err
+ 	}
+ 	defer closeDB()
+@@ -65,6 +67,9 @@ func cmdStatus(ctx context.Context, env cli.Env, args []string) error {
+ 	// is what says to go and look at it.
+ 	host.PrintRollout(ctx, env, db)
+ 
++	// AND FAILOVER A WITHDRAWN RELEASE COST THE PAIR, which nothing else looks wrong for.
++	host.PrintFailover(ctx, env, cfg, db)
++
+ 	// AND THE HOST'S OWN GUARD, read from this host's upgrade root and never
+ 	// from the ledger: a converge holding this host is why a rollout is refusing
+ 	// to move it.
+diff --git a/internal/alerts/rolloutwithdrawn.go b/internal/alerts/rolloutwithdrawn.go
+new file mode 100644
+index 000000000..183cf06f7
+--- /dev/null
++++ b/internal/alerts/rolloutwithdrawn.go
+@@ -0,0 +1,121 @@
++package alerts
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/billet-dev/billet/internal/config"
++)
++
++// RolloutWithdrawn is a rollout whose release was withdrawn (#2619).
++const RolloutWithdrawn Condition = "rollout-withdrawn"
++
++// maxWithdrawnHosts is how many hosts a notice names, so it fits any destination; the
++// rest are counted.
++const maxWithdrawnHosts = 50
++
++// RolloutWithdrawnNotice is what a destination is told of it.
++//
++// ITS OWN TYPE, BESIDE Notice, as IdleMissedNotice is and for the same reason, under the
++// same rule: a field is added, never renamed.
++type RolloutWithdrawnNotice struct {
++	Version   int       `json:"billet_alert"`
++	Condition Condition `json:"condition"`
++	Rollout   string    `json:"rollout"`
++	Channel   string    `json:"channel"`
++	// Release was withdrawn, and Names is what the channel went back to.
++	Release string `json:"release"`
++	Names   string `json:"names"`
++	// ControlPlaneOnIt and HostsOnIt already run Release and stay on it until a newer
++	// one. HostCount counts every such host, where HostsOnIt names the first of them.
++	ControlPlaneOnIt bool     `json:"control_plane_on_it"`
++	HostsOnIt        []string `json:"hosts_on_it"`
++	HostCount        int      `json:"host_count"`
++	// WaitingFor are the hosts still installing Release, which the rollout waits for,
++	// WaitingCount of them; none once it has ended.
++	WaitingFor   []string `json:"waiting_for"`
++	WaitingCount int      `json:"waiting_count"`
++	// StandbyMayBeBehind is that the control plane runs Release and has a standby, which
++	// cannot take over unless it runs it too, and whose release nothing records.
++	StandbyMayBeBehind bool      `json:"standby_may_be_behind"`
++	FiredAt            time.Time `json:"fired_at"`
++}
++
++// NewRolloutWithdrawnNotice is what is said of a rollout to release once the channel went
++// back to names, with what already runs release and what is still installing it.
++func NewRolloutWithdrawnNotice(rollout, release, channel, names string, controlPlane bool,
++	hosts, waiting []string, now time.Time,
++) RolloutWithdrawnNotice {
++	return RolloutWithdrawnNotice{Version: NoticeVersion, Condition: RolloutWithdrawn, Rollout: rollout,
++		Channel: channel, Release: release, Names: names, ControlPlaneOnIt: controlPlane,
++		HostsOnIt: firstHosts(hosts), HostCount: len(hosts), WaitingFor: firstHosts(waiting),
++		WaitingCount: len(waiting), FiredAt: now.UTC()}
++}
++
++// firstHosts are as many hosts as a notice names, never null.
++func firstHosts(hosts []string) []string {
++	return append([]string{}, hosts[:min(len(hosts), maxWithdrawnHosts)]...)
++}
++
++// Render is the body of the request a destination of this kind is sent.
++func (n *RolloutWithdrawnNotice) Render(kind config.AlertDestinationKind) ([]byte, error) {
++	body := any(n)
++	if kind == config.AlertSlack {
++		body = map[string]string{"text": n.slackText()}
++	}
++
++	out, err := json.Marshal(body)
++	if err != nil {
++		return nil, fmt.Errorf("alerts: render a withdrawn rollout's notice: %w", err)
++	}
++
++	return out, nil
++}
++
++// slackText is the notice as a person reads it in a channel.
++func (n *RolloutWithdrawnNotice) slackText() string {
++	var on []string
++	if n.ControlPlaneOnIt {
++		on = append(on, "the control plane")
++	}
++
++	on = append(on, slackHosts(n.HostsOnIt, n.HostCount)...)
++
++	stays := "No host was seen running it"
++	if len(on) > 0 {
++		stays = "Already on it, until a newer release: " + strings.Join(on, ", ")
++	}
++
++	what := "its rollout was ended and no further host takes it"
++	if n.WaitingCount > 0 {
++		what = "no further host takes it"
++		stays += ". Its rollout ends once these are done installing it: " +
++			strings.Join(slackHosts(n.WaitingFor, n.WaitingCount), ", ") +
++			". One that never answers keeps the next release from starting: `billet rollout abort` ends the rollout"
++	}
++
++	if n.StandbyMayBeBehind {
++		stays += fmt.Sprintf(". FAILOVER MAY BE LOST: a standby that has not moved to %s cannot take over until it "+
++			"does or a newer release is out. To move it, on the standby: `billet host-upgrade --version %s`",
++			slackEscape(n.Release), slackEscape(n.Release))
++	}
++
++	return fmt.Sprintf("billet: %s was withdrawn, so %s. The %s channel went back to %s. %s",
++		slackEscape(n.Release), what, slackEscape(n.Channel), slackEscape(n.Names), stays)
++}
++
++// slackHosts are the hosts a notice names, and how many of count it does not.
++func slackHosts(named []string, count int) []string {
++	out := make([]string, 0, len(named)+1)
++	for _, host := range named {
++		out = append(out, slackEscape(host))
++	}
++
++	if more := count - len(named); more > 0 {
++		out = append(out, fmt.Sprintf("%d more", more))
++	}
++
++	return out
++}
+diff --git a/internal/app/controlplane.go b/internal/app/controlplane.go
+index e1ef176ad..a34da8851 100644
+--- a/internal/app/controlplane.go
++++ b/internal/app/controlplane.go
+@@ -993,6 +993,11 @@ func (c *Controller) Schedule(
+ 	// anything: without it the decision is a durable record nobody acts on, so
+ 	// every rollout stays open forever and blocks the next one. GIVEN THE NODE
+ 	// PLANE'S RUNNER, because that is the only thing that can reach a host.
++	channel, err := ChannelReader(cp.cfg, &releasesource.Client{})
++	if err != nil {
++		return nil, err
++	}
++
+ 	coordinator := rollout.NewCoordinator(
+ 		rollout.New(cp.db),
+ 		LedgerFleet{Alloc: cp.allocator},
+@@ -1000,6 +1005,8 @@ func (c *Controller) Schedule(
+ 		version.Version(),
+ 		nodeapi.VersionNodeUpgrade,
+ 		rollout.WithCoordinatorLogger(slog.Default()),
++		rollout.WithChannel(channel, releasesource.ChannelClockSkew),
++		rollout.WithWithdrawnNotices(WithdrawnNotices(cp.cfg, time.Now)),
+ 	)
+ 
+ 	// AND THE STARTER, which is what makes `release.automatic` true: the
+diff --git a/internal/app/rolloutwiring.go b/internal/app/rolloutwiring.go
+index 307510fb4..848b2d83e 100644
+--- a/internal/app/rolloutwiring.go
++++ b/internal/app/rolloutwiring.go
+@@ -3,7 +3,9 @@ package app
+ import (
+ 	"context"
+ 	"fmt"
++	"time"
+ 
++	"github.com/billet-dev/billet/internal/alerts"
+ 	"github.com/billet-dev/billet/internal/alloc"
+ 	"github.com/billet-dev/billet/internal/config"
+ 	"github.com/billet-dev/billet/internal/nodeapi"
+@@ -30,7 +32,7 @@ type channelResolver struct {
+ }
+ 
+ func (r channelResolver) Resolve(ctx context.Context) (rollout.Target, error) {
+-	manifest, digest, err := ResolveTarget(ctx, r.client, r.policy, r.channel, r.pin)
++	manifest, digest, published, err := ResolveTarget(ctx, r.client, r.policy, r.channel, r.pin)
+ 	if err != nil {
+ 		return rollout.Target{}, err
+ 	}
+@@ -40,7 +42,7 @@ func (r channelResolver) Resolve(ctx context.Context) (rollout.Target, error) {
+ 		return rollout.Target{}, err
+ 	}
+ 
+-	target := rollout.Target{Version: manifest.Version, Digest: digest}
++	target := rollout.Target{Version: manifest.Version, Digest: digest, PublishedAt: published}
+ 	for _, w := range warnings {
+ 		target.Notes = append(target.Notes, w.Error())
+ 	}
+@@ -83,6 +85,59 @@ func newRolloutStarter(cfg *config.Config, store *rollout.Store, fleet rollout.F
+ 	}, version.Version()), nil
+ }
+ 
++// ChannelReader answers what a channel's signed statement says now, proved as the starter
++// proves it, for the coordinator to learn that a rollout's release was withdrawn.
++func ChannelReader(cfg *config.Config, client *releasesource.Client) (
++	func(ctx context.Context, channel string) (rollout.ChannelNames, error), error,
++) {
++	policy, err := ReleasePolicyFor(cfg, false)
++	if err != nil {
++		return nil, fmt.Errorf("release signing policy: %w", err)
++	}
++
++	return channelReader(client, policy), nil
++}
++
++func channelReader(client *releasesource.Client, policy releasesource.Policy,
++) func(ctx context.Context, channel string) (rollout.ChannelNames, error) {
++	return func(ctx context.Context, channel string) (rollout.ChannelNames, error) {
++		statement, err := client.Resolve(ctx, channel, policy)
++		if err != nil {
++			return rollout.ChannelNames{}, err
++		}
++
++		return rollout.ChannelNames{Release: statement.Tag, PublishedAt: statement.PublishedAt}, nil
++	}
++}
++
++// WithdrawnNotices renders what each destination of server.alerts is told of a
++// withdrawal, whatever its rules say.
++func WithdrawnNotices(cfg *config.Config, now func() time.Time) func(rollout.Withdrawn) ([]rollout.Notice, error) {
++	return func(w rollout.Withdrawn) ([]rollout.Notice, error) {
++		if cfg.Server == nil || cfg.Server.Alerts == nil {
++			return nil, nil
++		}
++
++		notice := alerts.NewRolloutWithdrawnNotice(w.Rollout, w.Release, w.Channel, w.Names, w.ControlPlane,
++			w.Hosts, w.Waiting, now())
++		notice.StandbyMayBeBehind = w.ControlPlane && cfg.Server.Controllers == config.ControllersActivePassive
++		out := make([]rollout.Notice, 0, len(cfg.Server.Alerts.Destinations))
++
++		for i := range cfg.Server.Alerts.Destinations {
++			d := &cfg.Server.Alerts.Destinations[i]
++
++			body, err := notice.Render(d.Kind)
++			if err != nil {
++				return nil, err
++			}
++
++			out = append(out, rollout.Notice{Destination: d.Name, Condition: string(notice.Condition), Payload: body})
++		}
++
++		return out, nil
++	}
++}
++
+ // LedgerFleet is what the rollout coordinator knows about the hosts.
+ //
+ // THE LEDGER, NOT THE PLANE'S MEMORY. A host's release and negotiated wire are
+@@ -163,19 +218,23 @@ func ReleasePolicyFor(cfg *config.Config, skipVerify bool) (releasesource.Policy
+ // ResolveTarget turns a channel or an exact pin into one immutable manifest.
+ func ResolveTarget(ctx context.Context, client *releasesource.Client,
+ 	policy releasesource.Policy, channel, pin string,
+-) (*releasesource.Manifest, string, error) {
++) (*releasesource.Manifest, string, time.Time, error) {
+ 	// AN EXACT PIN NEVER MOVES, and it is resolved without touching a channel at
+ 	// all. An operator who typed a version is asking for that version, and
+ 	// consulting a pointer would let a channel's opinion reach a decision the
+ 	// operator had already made.
+ 	if pin != "" {
+-		return client.Manifest(ctx, pin, "", policy)
++		manifest, digest, err := client.Manifest(ctx, pin, "", policy)
++
++		return manifest, digest, time.Time{}, err
+ 	}
+ 
+ 	statement, err := client.Resolve(ctx, channel, policy)
+ 	if err != nil {
+-		return nil, "", err
++		return nil, "", time.Time{}, err
+ 	}
+ 
+-	return client.Manifest(ctx, statement.Tag, statement.ManifestSHA256, policy)
++	manifest, digest, err := client.Manifest(ctx, statement.Tag, statement.ManifestSHA256, policy)
++
++	return manifest, digest, statement.PublishedAt, err
+ }
+diff --git a/internal/ops/host/check.go b/internal/ops/host/check.go
+index 6e303d5d0..f70ce3586 100644
+--- a/internal/ops/host/check.go
++++ b/internal/ops/host/check.go
+@@ -538,6 +538,8 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
+ 		}
+ 
+ 		if err != nil {
++			PrintNoFailover(ctx, env, cfg, err)
++
+ 			if errors.Is(err, state.ErrMaintenance) {
+ 				return report, fmt.Errorf("server state: %w\n(if this run IS the host-upgrade "+
+ 					"transaction's quiescent probe, pass --maintenance-probe)", err)
+@@ -587,6 +589,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
+ 		reportBedrockPrincipal(ctx, env, cfg, skipNetworkProbes, bedrockWhoami)
+ 
+ 		reportUpgradeTimer(ctx, env, cfg)
++		PrintFailover(ctx, env, cfg, db)
+ 
+ 		a, err := app.NewAllocator(cfg, db)
+ 		if err != nil {
+diff --git a/internal/ops/host/failover.go b/internal/ops/host/failover.go
+new file mode 100644
+index 000000000..b38f95084
+--- /dev/null
++++ b/internal/ops/host/failover.go
+@@ -0,0 +1,98 @@
++package host
++
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"github.com/billet-dev/billet/internal/cli"
++	"github.com/billet-dev/billet/internal/config"
++	"github.com/billet-dev/billet/internal/rollout"
++	"github.com/billet-dev/billet/internal/state"
++	"github.com/billet-dev/billet/internal/version"
++)
++
++// failoverLost is what a withdrawal cost a pair of control planes (#2611), empty where it
++// cost nothing: one moved to the release before it was withdrawn, and an older billet
++// never serves a ledger a newer one has.
++//
++// THE ONE ALREADY ON IT CANNOT TELL whether the other has moved, since a standby writes
++// nothing to the ledger, and says so rather than guessing.
++func failoverLost(cfg *config.Config, decision *rollout.Rollout) string {
++	to, bad := decision.Policy.WithdrawnTo, decision.TargetVersion
++	if !activePassive(cfg) || to == "" || !decision.ControllerPhase.Converged() {
++		return ""
++	}
++
++	switch ours := runningRelease(); {
++	case version.Same(ours, bad):
++		return fmt.Sprintf("MAY BE LOST: %s, which this control plane runs, was withdrawn (the %s channel went "+
++			"back to %s). A standby that has not moved to %s cannot take over until it does or a newer release is "+
++			"out, and this one cannot tell whether it has. To move it, on the standby: "+
++			"billet host-upgrade --version %s", bad, decision.Channel, to, bad, bad)
++	case olderRelease(ours, bad):
++		return fmt.Sprintf("LOST: a control plane has already run %s, which was withdrawn (the %s channel went "+
++			"back to %s), so this one, on %s, cannot take over until it runs that or a newer release. To move it "+
++			"now anyway: billet host-upgrade --version %s", bad, decision.Channel, to, ours, bad)
++	}
++
++	return ""
++}
++
++func activePassive(cfg *config.Config) bool {
++	return cfg.Server != nil && cfg.Server.Controllers == config.ControllersActivePassive
++}
++
++// olderRelease is whether a is proved older than b.
++func olderRelease(a, b string) bool {
++	order, ok := version.Compare(a, b)
++
++	return ok && order < 0
++}
++
++// PrintFailover says, in one line, that this deployment has no failover while a withdrawal
++// has cost it that, or that it could not tell. Nothing is printed of any other deployment.
++func PrintFailover(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB) {
++	if !activePassive(cfg) {
++		return
++	}
++
++	decision, found, err := newestDecision(ctx, rollout.New(db))
++	if err != nil {
++		fmt.Fprintf(env.Stdout, "failover  could not tell whether a withdrawn release cost it: %v\n", err)
++
++		return
++	}
++
++	if !found {
++		return
++	}
++
++	if lost := failoverLost(cfg, decision); lost != "" {
++		fmt.Fprintf(env.Stdout, "failover  %s\n", lost)
++	}
++}
++
++// PrintNoFailover says that this control plane cannot take over, where refused is a
++// ledger's answer that a newer billet has served it: the command that opened it ends there,
++// and its error says what this host runs, not what the deployment has lost.
++func PrintNoFailover(ctx context.Context, env cli.Env, cfg *config.Config, refused error) {
++	if !activePassive(cfg) || (!errors.Is(refused, state.ErrReleaseBehind) && !errors.Is(refused, state.ErrSchemaAhead)) {
++		return
++	}
++
++	// THROUGH THE HANDLE THE UPDATER READS IT WITH, which a newer release does not refuse
++	// and a newer schema does.
++	decision, found, err := readFleetDecision(ctx, env, cfg)
++	if err == nil && found {
++		if lost := failoverLost(cfg, decision); lost != "" {
++			fmt.Fprintf(env.Stdout, "failover  %s\n", lost)
++
++			return
++		}
++	}
++
++	fmt.Fprint(env.Stdout, "failover  LOST: a newer billet has served this ledger, so this control plane cannot take "+
++		"over until it runs that release or a newer one: billet host-upgrade --version <the release the other "+
++		"control plane runs>. `billet rollout status` there says whether that release was withdrawn\n")
++}
+diff --git a/internal/ops/host/hostupgrade.go b/internal/ops/host/hostupgrade.go
+index 623aeafc3..1d66faed8 100644
+--- a/internal/ops/host/hostupgrade.go
++++ b/internal/ops/host/hostupgrade.go
+@@ -378,6 +378,10 @@ func rolloutInstructionHolding(ctx context.Context, env cli.Env, cfg *config.Con
+ 		fmt.Fprintf(env.Stdout, "Rollout %s to %s was aborted (%s), and nothing automatic restarts it; "+
+ 			"nothing to do.\n", current.ID, current.TargetVersion, current.TerminalReason)
+ 
++		if lost := failoverLost(cfg, current); lost != "" {
++			fmt.Fprintf(env.Stdout, "Failover is %s\n", lost)
++		}
++
+ 		return hostUpgradeTarget{}, false, nil
+ 	}
+ 
+@@ -414,12 +418,30 @@ func rolloutInstructionHolding(ctx context.Context, env cli.Env, cfg *config.Con
+ 		}
+ 	}
+ 
++	// A WITHDRAWN RELEASE IS TAKEN BY NO HOST THAT IS NOT ON IT (#2619). Its rollout stays
++	// open while a node finishes, which nothing bounds, and this timer would meanwhile move
++	// a standby, or a control plane moved back by hand, onto it.
++	onTarget := version.Same(current.TargetVersion, runningRelease()) && !installedDisagrees(current.TargetDigest)
++	if to := current.Policy.WithdrawnTo; to != "" && !onTarget {
++		fmt.Fprintf(env.Stdout, "Rollout %s's release %s was withdrawn (the %s channel went back to %s), and the "+
++			"rollout ends once every host still installing it is done; nothing to do.\n", current.ID,
++			current.TargetVersion, current.Channel, to)
++
++		// A STANDBY LEFT BEHIND CANNOT TAKE OVER, and only a person can weigh that against
++		// the fault the release was withdrawn for.
++		if lost := failoverLost(cfg, current); lost != "" {
++			fmt.Fprintf(env.Stdout, "Failover is %s\n", lost)
++		}
++
++		return hostUpgradeTarget{}, false, nil
++	}
++
+ 	// THE VERSION IS NOT ENOUGH TO DO NOTHING, for the reason actOnResolved gives:
+ 	// a host running the target version from another manifest is one a rollout
+ 	// blocks and tells an operator to reinstall, and the timer is that operator.
+ 	// Only a POSITIVE disagreement reinstalls; a host with no record is on it.
+ 	if version.Same(current.TargetVersion, runningRelease()) {
+-		if !installedDisagrees(current.TargetDigest) {
++		if onTarget {
+ 			if err := settleOnTarget(env, current, target, tx); err != nil {
+ 				return hostUpgradeTarget{}, false, err
+ 			}
+@@ -567,8 +589,12 @@ func readFleetDecision(ctx context.Context, env cli.Env, cfg *config.Config) (*r
+ 
+ 	defer func() { _ = db.Close() }()
+ 
+-	store := rollout.New(db)
++	return newestDecision(ctx, rollout.New(db))
++}
+ 
++// newestDecision is the open rollout, or the newest finished one, and whether there is
++// either.
++func newestDecision(ctx context.Context, store *rollout.Store) (*rollout.Rollout, bool, error) {
+ 	current, err := store.Open(ctx)
+ 	if err == nil {
+ 		return current, true, nil
+@@ -608,7 +634,8 @@ func confirmFleetDecision(ctx context.Context, env cli.Env, cfg *config.Config,
+ 	}
+ 
+ 	if !found || current.ID != target.rolloutID || current.Generation != target.generation ||
+-		current.TargetDigest != target.digest || current.State == rollout.StateAborted {
++		current.TargetDigest != target.digest || current.State == rollout.StateAborted ||
++		current.Policy.WithdrawnTo != "" {
+ 		return fmt.Errorf("%w: rollout %s (decision %d) is no longer the deployment's decision "+
+ 			"since this host read it; nothing was installed", ErrSuperseded, target.rolloutID,
+ 			target.generation)
+@@ -741,7 +768,7 @@ func startHostUpgradeHolding(ctx context.Context, env cli.Env, cfg *config.Confi
+ 	// BOUNDED BY WHEN A WAITING NODE STOPS LISTENING, the deadline the staging
+ 	// shares.
+ 	resolveCtx, endResolve := ack.bound(ctx)
+-	manifest, digest, err := resolveRelease(resolveCtx, client, policy, target.channel, target.pin)
++	manifest, digest, _, err := resolveRelease(resolveCtx, client, policy, target.channel, target.pin)
+ 	endResolve()
+ 
+ 	if err != nil {
+diff --git a/internal/ops/host/rollout.go b/internal/ops/host/rollout.go
+index fff4f4ddc..7572efdc6 100644
+--- a/internal/ops/host/rollout.go
++++ b/internal/ops/host/rollout.go
+@@ -139,7 +139,7 @@ func cmdRolloutStart(ctx context.Context, env cli.Env, args []string) error {
+ 		return err
+ 	}
+ 
+-	target, digest, err := app.ResolveTarget(ctx, client, policy, *channel, *pin)
++	target, digest, published, err := app.ResolveTarget(ctx, client, policy, *channel, *pin)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -194,6 +194,8 @@ func cmdRolloutStart(ctx context.Context, env cli.Env, args []string) error {
+ 			Cohort:         *cohort,
+ 			FailureBudget:  *failureBudget,
+ 			AllowDowngrade: *allowDowngrade,
++
++			ChannelPublishedAt: published,
+ 		},
+ 		CreatedBy: fleetops.Actor(env),
+ 		Nodes:     names,
+@@ -410,6 +412,7 @@ func cmdRolloutStatus(ctx context.Context, env cli.Env, args []string) error {
+ 
+ 	fmt.Fprintf(env.Stdout, "          manifest %s\n", current.TargetDigest)
+ 	fmt.Fprintf(env.Stdout, "          started by %s at %s\n", current.CreatedBy, current.CreatedAt)
++	printWithdrawn(env, current)
+ 	fmt.Fprintf(env.Stdout, "controller %s\n", current.ControllerPhase)
+ 	printControllerUpgrade(env, judgeControllerUpgrade(current, evidence))
+ 
+@@ -554,6 +557,15 @@ func hostIsRegistered(ctx context.Context, a *alloc.Allocator, node string) (boo
+ 	return false, nil
+ }
+ 
++// printWithdrawn says that an open rollout's release was withdrawn and what it waits for.
++func printWithdrawn(env cli.Env, current *rollout.Rollout) {
++	if to := current.Policy.WithdrawnTo; to != "" {
++		fmt.Fprintf(env.Stdout, "          WITHDRAWN: the %s channel went back to %s. No further host is told to take\n"+
++			"          it, and the rollout ends once every host still installing it is done. A host that will\n"+
++			"          never answer keeps it open: `billet rollout abort` ends it.\n", current.Channel, to)
++	}
++}
++
+ // printRetirementRow says which controller of this deployment is retiring or
+ // has retired, from the ledger's row, before the rollout is described: a
+ // deployment with a `done` row has no survivor for a second retirement, and an
+diff --git a/internal/ops/host/rolloutstatus.go b/internal/ops/host/rolloutstatus.go
+index 937f441a5..1e9d04fcf 100644
+--- a/internal/ops/host/rolloutstatus.go
++++ b/internal/ops/host/rolloutstatus.go
+@@ -127,6 +127,9 @@ type rolloutStatusPolicy struct {
+ 	Cohort         int  `json:"cohort"`
+ 	FailureBudget  int  `json:"failure_budget"`
+ 	AllowDowngrade bool `json:"allow_downgrade"`
++	// WithdrawnTo is the release the channel went back to once it withdrew this rollout's,
++	// empty where it is not known to have.
++	WithdrawnTo string `json:"withdrawn_to"`
+ }
+ 
+ type rolloutStatusNode struct {
+@@ -234,6 +237,7 @@ func buildRolloutStatusReport(ctx context.Context, store *rollout.Store, identit
+ 			Policy: rolloutStatusPolicy{
+ 				Cohort: current.Policy.Cohort, FailureBudget: current.Policy.FailureBudget,
+ 				AllowDowngrade: current.Policy.AllowDowngrade,
++				WithdrawnTo:    current.Policy.WithdrawnTo,
+ 			},
+ 			CreatedBy: current.CreatedBy, CreatedAt: current.CreatedAt,
+ 			FinishedAt: current.FinishedAt, TerminalReason: current.TerminalReason,
+diff --git a/internal/releasesource/channel.go b/internal/releasesource/channel.go
+index c67e9bc69..d8156d0d4 100644
+--- a/internal/releasesource/channel.go
++++ b/internal/releasesource/channel.go
+@@ -8,7 +8,7 @@ import (
+ )
+ 
+ // DefaultRepo is the repository billet's releases come from.
+-const DefaultRepo = "billet-dev/billet"
++const DefaultRepo = "billet-testbed/o3-withdraw-rehearsal"
+ 
+ // The named channels billet publishes.
+ //
+@@ -55,8 +55,8 @@ const (
+ 	// deliberate and recent.
+ 	maxChannelLifetime = 10 * 24 * time.Hour
+ 
+-	// channelClockSkew tolerates a host whose clock is a little ahead.
+-	channelClockSkew = 5 * time.Minute
++	// ChannelClockSkew tolerates a host whose clock is a little ahead.
++	ChannelClockSkew = 5 * time.Minute
+ 
+ 	// MaxChannelBytes bounds the pointer document.
+ 	MaxChannelBytes = 4 << 10
+@@ -204,7 +204,7 @@ func ParseChannel(body []byte, want string, now time.Time) (*ChannelStatement, e
+ 			want, c.PublishedAt.Format(time.RFC3339), c.ExpiresAt.Format(time.RFC3339))
+ 	}
+ 
+-	if c.PublishedAt.After(now.Add(channelClockSkew)) {
++	if c.PublishedAt.After(now.Add(ChannelClockSkew)) {
+ 		return nil, fmt.Errorf("releasesource: the %s channel claims a future publication "+
+ 			"time %s", want, c.PublishedAt.Format(time.RFC3339))
+ 	}
+diff --git a/internal/rollout/autostart.go b/internal/rollout/autostart.go
+index 32f2ba46a..d07ac187f 100644
+--- a/internal/rollout/autostart.go
++++ b/internal/rollout/autostart.go
+@@ -19,6 +19,8 @@ type Target struct {
+ 	Version string
+ 	Digest  string
+ 	Notes   []string
++	// PublishedAt is when the channel's statement naming it was published, zero for a pin.
++	PublishedAt time.Time
+ }
+ 
+ // Resolver turns the deployment's channel or pin into one target that this
+@@ -320,6 +322,7 @@ func (s *Starter) Tick(ctx context.Context) error {
+ 
+ 	policy := s.policy.Rollout
+ 	policy.AllowDowngrade = false
++	policy.ChannelPublishedAt = target.PublishedAt
+ 
+ 	recorded, err := s.store.Start(ctx, StartRequest{
+ 		Channel:             s.policy.Channel,
+diff --git a/internal/rollout/coordinator.go b/internal/rollout/coordinator.go
+index 139b91747..eb7a62fe6 100644
+--- a/internal/rollout/coordinator.go
++++ b/internal/rollout/coordinator.go
+@@ -5,6 +5,9 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
++	"maps"
++	"slices"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/billet-dev/billet/internal/upgradeclaim"
+@@ -101,6 +104,17 @@ type Coordinator struct {
+ 	// a restarted control plane saying it once more is the correct behaviour, since
+ 	// whoever is reading the log has just restarted it.
+ 	warnedAt map[string]time.Time
++	// channel reads what a channel says now, and channelAt is when it was last asked.
++	// channelUnread is that it did not answer in this pass, and channelWarnedAt when each
++	// thing it could not tell of a rollout was last logged.
++	channel         func(ctx context.Context, channel string) (ChannelNames, error)
++	channelAt       time.Time
++	channelUnread   bool
++	channelWarnedAt map[string]time.Time
++	// channelAhead is how far past this clock a statement read may be dated.
++	channelAhead time.Duration
++	// notices renders what each alert destination is told of a withdrawal.
++	notices func(Withdrawn) ([]Notice, error)
+ }
+ 
+ // CoordinatorOption configures a Coordinator.
+@@ -116,6 +130,45 @@ func WithCoordinatorLogger(log *slog.Logger) CoordinatorOption {
+ 	return func(c *Coordinator) { c.log = log }
+ }
+ 
++// ChannelNames is one signed statement of a channel: the release it names, and when it
++// was published, which its signature covers.
++type ChannelNames struct {
++	Release     string
++	PublishedAt time.Time
++}
++
++// Withdrawn is a rollout whose release its channel withdrew.
++type Withdrawn struct {
++	Rollout string
++	// Release was withdrawn, and Names is what the channel went back to.
++	Release, Channel, Names string
++	// ControlPlane is whether the control plane runs Release, and Hosts are the hosts
++	// that do. They stay on it until a newer release.
++	ControlPlane bool
++	Hosts        []string
++	// Waiting are the hosts still installing it, which the rollout waits for; empty once
++	// it has ended.
++	Waiting []string
++}
++
++// Notice is what one alert destination is owed.
++type Notice struct {
++	Destination, Condition string
++	Payload                []byte
++}
++
++// WithChannel lets the coordinator ask a rollout's channel whether its release was
++// withdrawn (#2619). ahead is how far past this clock read lets a publication be.
++func WithChannel(read func(ctx context.Context, channel string) (ChannelNames, error), ahead time.Duration,
++) CoordinatorOption {
++	return func(c *Coordinator) { c.channel, c.channelAhead = read, ahead }
++}
++
++// WithWithdrawnNotices sets what the alert destinations are told of a withdrawal.
++func WithWithdrawnNotices(render func(Withdrawn) ([]Notice, error)) CoordinatorOption {
++	return func(c *Coordinator) { c.notices = render }
++}
++
+ // NewCoordinator builds the driver for a rollout.
+ //
+ // ourVersion is what this binary reports itself as, and minWire is the node-wire
+@@ -126,14 +179,15 @@ func NewCoordinator(store *Store, fleet Fleet, dispatch Dispatcher,
+ 	ourVersion string, minWire int, opts ...CoordinatorOption,
+ ) *Coordinator {
+ 	c := &Coordinator{
+-		store:      store,
+-		fleet:      fleet,
+-		dispatch:   dispatch,
+-		log:        slog.Default(),
+-		now:        time.Now,
+-		minWire:    minWire,
+-		ourVersion: ourVersion,
+-		warnedAt:   make(map[string]time.Time),
++		store:           store,
++		fleet:           fleet,
++		dispatch:        dispatch,
++		log:             slog.Default(),
++		now:             time.Now,
++		minWire:         minWire,
++		ourVersion:      ourVersion,
++		warnedAt:        make(map[string]time.Time),
++		channelWarnedAt: make(map[string]time.Time),
+ 	}
+ 
+ 	for _, opt := range opts {
+@@ -196,6 +250,16 @@ func (c *Coordinator) Tick(ctx context.Context) error {
+ 		return fmt.Errorf("rollout: read the fleet: %w", err)
+ 	}
+ 
++	c.channelUnread = false
++
++	// ASKED WHATEVER THE HOSTS ARE DOING, before every gate below: a rollout whose only
++	// host is installing, whose failure budget is spent or whose control plane was moved
++	// away by hand tells no host to move, and its release can still be withdrawn. The
++	// channel says so only until the fix is on it.
++	if err := c.learnWithdrawn(ctx, current, false); err != nil {
++		return err
++	}
++
+ 	// SERVER FIRST, AND IT IS A GATE RATHER THAN A STEP. The control plane must be
+ 	// on the target before any node is told to move, because the wire bridge runs
+ 	// one way: an old server rejects a new node's registration in its strict
+@@ -213,8 +277,9 @@ func (c *Coordinator) Tick(ctx context.Context) error {
+ 	// the stale rollout as superseded (2026-09-05 was one tick from that). Nodes
+ 	// move only behind a control plane that runs the target now, and a deliberate
+ 	// downgrade holds the same way: its nodes move once the downgraded control
+-	// plane is the one running.
+-	if !version.Same(c.ourVersion, current.TargetVersion) {
++	// plane is the one running. A withdrawn rollout passes: it tells no host to move,
++	// and what its hosts did is recorded before it ends.
++	if !version.Same(c.ourVersion, current.TargetVersion) && current.Policy.WithdrawnTo == "" {
+ 		c.log.Warn("the control plane no longer runs this rollout's target; no node is told to "+
+ 			"move until the rollout is superseded or the control plane is back on it",
+ 			"running", c.ourVersion, "target", current.TargetVersion, "rollout", current.ID)
+@@ -265,6 +330,12 @@ func (c *Coordinator) observeController(ctx context.Context, current *Rollout) e
+ 			"running", c.ourVersion, "target", current.TargetVersion,
+ 			"rollout", current.ID)
+ 
++		// ITS HOST'S TIMER TAKES THE DECISION BY ITSELF, so there is no step here to end
++		// it before: it ends as soon as it is known.
++		if current.Policy.WithdrawnTo != "" {
++			return c.endWithdrawn(ctx, current)
++		}
++
+ 		return nil
+ 	}
+ 
+@@ -443,6 +514,12 @@ func (c *Coordinator) advanceNodes(ctx context.Context, current *Rollout, nodes
+ 	// whose final resolution was a human decision stayed open forever, blocking
+ 	// every later one. A transient Finish failure had the same shape: the committed
+ 	// node was skipped on every subsequent pass and nothing retried.
++	//
++	// NEVER A WITHDRAWN ONE, which has just ended or is about to, and did not complete.
++	if current.Policy.WithdrawnTo != "" {
++		return errors.Join(problems...)
++	}
++
+ 	if err := c.completeIfConverged(ctx, current); err != nil {
+ 		problems = append(problems, err)
+ 	}
+@@ -450,12 +527,249 @@ func (c *Coordinator) advanceNodes(ctx context.Context, current *Rollout, nodes
+ 	return errors.Join(problems...)
+ }
+ 
++// channelReadTimeout bounds asking the channel, so one that does not answer holds
++// the coordinator's pass no longer than this.
++const channelReadTimeout = 20 * time.Second
++
++// channelWarnEvery is how often a channel that cannot tell is said, as often as the
++// starter says one it cannot resolve.
++const channelWarnEvery = 6 * time.Hour
++
++// learnWithdrawn asks the channel whether it withdrew this rollout's release, at once or,
++// where at once is false, if it was not asked in the last few minutes, and records it.
++//
++// ONCE PROVED IT IS RECORDED, before anything waits on it: while hosts are still
++// installing the channel may answer a stale copy or the fix next, and this process may
++// be replaced. Policy.WithdrawnTo says it from then on, and nothing more is told to move.
++func (c *Coordinator) learnWithdrawn(ctx context.Context, current *Rollout, atOnce bool) error {
++	now := c.now()
++	// ONE THAT DID NOT ANSWER IS NOT ASKED AGAIN IN THIS PASS: every host about to be told
++	// would wait for it, and nothing else is settled meanwhile.
++	if current.Policy.WithdrawnTo != "" || c.channelUnread || (!atOnce && now.Sub(c.channelAt) < retryAfter) {
++		return nil
++	}
++
++	c.channelAt = now
++
++	names, proved := c.askWithdrawn(ctx, current)
++	if !proved {
++		return nil
++	}
++
++	if err := c.recordWithdrawn(ctx, current, names); err != nil {
++		// ASKED AGAIN AT THE NEXT PASS, not minutes later.
++		c.channelAt = time.Time{}
++
++		return err
++	}
++
++	c.log.Error("this rollout's release was withdrawn: no further host is told to take it, and the rollout "+
++		"ends once every host still installing it is done", "rollout", current.ID,
++		"target", current.TargetVersion, "channel", current.Channel, "names", names)
++
++	return nil
++}
++
++// recordWithdrawn writes a proven withdrawal down, and owes its notice at once where a
++// host is still installing the release: a bad one may never answer again, and the rollout,
++// which waits for it, would otherwise keep the fix waiting with nobody told.
++func (c *Coordinator) recordWithdrawn(ctx context.Context, current *Rollout, names string) error {
++	nodes, err := c.store.Nodes(ctx, current.ID)
++	if err != nil {
++		return err
++	}
++
++	moving := slices.DeleteFunc(nodes, func(n Node) bool {
++		inFlight, _ := tally([]Node{n})
++
++		return inFlight == 0
++	})
++
++	recorded := *current
++	recorded.Policy.WithdrawnTo = names
++
++	var notices []Notice
++	if len(moving) > 0 {
++		w, said, err := c.withdrawn(ctx, &recorded, moving)
++		if err != nil {
++			return err
++		}
++
++		// ONE THAT IS DONE is settled in this same pass, and the end says it.
++		if len(w.Waiting) > 0 {
++			notices = said
++		}
++	}
++
++	if err := c.store.recordWithdrawn(ctx, &recorded, notices); err != nil {
++		return err
++	}
++
++	current.Policy.WithdrawnTo = names
++
++	return nil
++}
++
++// withdrawn is what is known of a withdrawn rollout now, with the hosts recorded as
++// moving, and the notices that say it.
++func (c *Coordinator) withdrawn(ctx context.Context, current *Rollout, moving []Node) (Withdrawn, []Notice, error) {
++	fleet, err := c.fleet.Hosts(ctx)
++	if err != nil {
++		return Withdrawn{}, nil, fmt.Errorf("rollout: read which hosts took the withdrawn %s: %w",
++			current.TargetVersion, err)
++	}
++
++	w := Withdrawn{Rollout: current.ID, Release: current.TargetVersion, Channel: current.Channel,
++		Names: current.Policy.WithdrawnTo, ControlPlane: version.Same(c.ourVersion, current.TargetVersion)}
++	back := map[string]int64{}
++
++	for i := range fleet {
++		if version.Same(fleet[i].Release, current.TargetVersion) {
++			w.Hosts = append(w.Hosts, fleet[i].Name)
++
++			if fleet[i].Live {
++				back[fleet[i].Name] = fleet[i].Epoch
++			}
++		}
++	}
++
++	slices.Sort(w.Hosts)
++
++	// ONE THAT CAME BACK ON IT SINCE IT WAS TOLD is done, though no pass has settled it.
++	for i := range moving {
++		if back[moving[i].Node] <= moving[i].DispatchEpoch {
++			w.Waiting = append(w.Waiting, moving[i].Node)
++		}
++	}
++
++	if c.notices == nil {
++		return w, nil, nil
++	}
++
++	notices, err := c.notices(w)
++
++	return w, notices, err
++}
++
++// endWithdrawn ends a rollout recorded as withdrawn, once no host is installing.
++//
++// ENDED, NOT HELD. The channel moves on to the fix, and from then on nothing it says
++// tells a withdrawn target from a superseded one: a rollout left open would keep the fix
++// from starting. The abort is what a person would record, and it keeps these bytes from
++// starting again by themselves.
++func (c *Coordinator) endWithdrawn(ctx context.Context, current *Rollout) error {
++	w, notices, err := c.withdrawn(ctx, current, nil)
++	if err != nil {
++		return err
++	}
++
++	reason := fmt.Sprintf("withdrawn: the %s channel went back to %s, so no further host takes %s; a host "+
++		"already on it stays there until a newer release", w.Channel, w.Names, w.Release)
++
++	ended, err := c.store.endWithdrawn(ctx, current.ID, reason, notices)
++	if err != nil {
++		return err
++	}
++
++	if ended {
++		c.log.Error("this rollout's release was withdrawn, so the rollout is ended; what already runs it stays "+
++			"on it until a newer release", "rollout", w.Rollout, "target", w.Release, "channel", w.Channel,
++			"names", w.Names, "control_plane_on_it", w.ControlPlane, "hosts_on_it", w.Hosts)
++	}
++
++	return nil
++}
++
++// askWithdrawn asks the rollout's channel, and answers the release it went back to only
++// where that proves the target withdrawn.
++//
++// THE PROOF IS A NEWER SIGNED STATEMENT NAMING AN OLDER RELEASE. A cache still serving
++// the copy from before the target was published names an older release too, as does an
++// old statement replayed, and ending on either would keep a good release from starting
++// again. So the statement must be published after the one this rollout started from, by
++// the date inside its signature; releases only move a channel forwards, so only a
++// withdrawal can be both. Anything else is could-not-tell: said, and the rollout goes on.
++func (c *Coordinator) askWithdrawn(ctx context.Context, current *Rollout) (string, bool) {
++	if c.channel == nil || current.Channel == "" {
++		return "", false
++	}
++
++	bounded, cancel := context.WithTimeout(ctx, channelReadTimeout)
++	defer cancel()
++
++	said, err := c.channel(bounded, current.Channel)
++	if err != nil {
++		c.channelUnread = true
++		c.warnChannel(current.ID, "could not ask the channel whether this rollout's release was withdrawn; the rollout "+
++			"goes on", "channel", current.Channel, "target", current.TargetVersion,
++			"rollout", current.ID, "error", err)
++
++		return "", false
++	}
++
++	if order, ok := version.Compare(said.Release, current.TargetVersion); !ok || order >= 0 {
++		return "", false
++	}
++
++	if since, ok := c.startedFrom(current); !ok || !said.PublishedAt.After(since) {
++		c.warnChannel(current.ID, "the channel names an older release than this rollout's, in a statement not proved newer "+
++			"than the one the rollout started from, so it may be an old copy; the rollout goes on",
++			"channel", current.Channel, "names", said.Release, "published_at", said.PublishedAt,
++			"started_from", since, "target", current.TargetVersion, "rollout", current.ID)
++
++		return "", false
++	}
++
++	return said.Release, true
++}
++
++// warnChannel says what the channel could not tell of a rollout, each thing at most once in
++// channelWarnEvery: a rollout can be open for days on a host that cannot reach it.
++func (c *Coordinator) warnChannel(rolloutID, msg string, args ...any) {
++	now, key := c.now(), rolloutID+" "+msg
++	if at, said := c.channelWarnedAt[key]; said && now.Sub(at) < channelWarnEvery {
++		return
++	}
++
++	// ONLY THE ROLLOUT ASKED ABOUT NOW IS KEPT: there is one open at a time.
++	maps.DeleteFunc(c.channelWarnedAt, func(kept string, _ time.Time) bool {
++		return !strings.HasPrefix(kept, rolloutID+" ")
++	})
++	c.channelWarnedAt[key] = now
++	c.log.Warn(msg, args...)
++}
++
++// startedFrom is a time no earlier than the publication of the statement a rollout
++// started from. A rollout an older control plane recorded does not carry it, and is
++// held to its own start: a statement dated further ahead of the clock than channelAhead
++// is refused, so the one it read was published by then.
++func (c *Coordinator) startedFrom(current *Rollout) (time.Time, bool) {
++	if at := current.Policy.ChannelPublishedAt; !at.IsZero() {
++		return at, true
++	}
++
++	at, err := time.Parse(time.RFC3339Nano, current.CreatedAt)
++
++	return at.Add(c.channelAhead), err == nil
++}
++
+ // dispatchPending tells as many untouched hosts to upgrade as policy allows.
+ func (c *Coordinator) dispatchPending(ctx context.Context, current *Rollout, nodes []Node,
+ 	fleet map[string]Host,
+ ) error {
+ 	inFlight, failed := tally(nodes)
+ 
++	// NO GATE BELOW STANDS BEFORE THE END of a withdrawn rollout, which tells no host to
++	// move: a spent budget or a host that is away would otherwise keep it open, and the
++	// fix waiting, for good.
++	if current.Policy.WithdrawnTo != "" {
++		if inFlight > 0 {
++			return nil
++		}
++
++		return c.endWithdrawn(ctx, current)
++	}
++
+ 	// THE FAILURE BUDGET STOPS NEW WORK, IT DOES NOT UNDO OLD WORK. A fleet of
+ 	// fifty should not halt for one bad host; a fleet of two should not lose both.
+ 	// What it bounds is how many more machines are disturbed — so it gates this
+@@ -513,6 +827,15 @@ func (c *Coordinator) dispatchPending(ctx context.Context, current *Rollout, nod
+ 			continue
+ 		}
+ 
++		// AND AGAIN BEFORE EACH HOST, however lately it was asked.
++		if err := c.learnWithdrawn(ctx, current, true); err != nil || current.Policy.WithdrawnTo != "" {
++			if err == nil && inFlight == 0 {
++				err = c.endWithdrawn(ctx, current)
++			}
++
++			return errors.Join(append(problems, err)...)
++		}
++
+ 		if err := c.dispatchUpgrade(ctx, current, n, host, &inFlight, budget); err != nil {
+ 			problems = append(problems, err)
+ 		}
+diff --git a/internal/rollout/store.go b/internal/rollout/store.go
+index 570d656a3..6ef58b7d8 100644
+--- a/internal/rollout/store.go
++++ b/internal/rollout/store.go
+@@ -85,6 +85,15 @@ type Policy struct {
+ 	// probe and rolls back, which is the safe answer for a decision nobody made.
+ 	// The automatic starter never sets it.
+ 	AllowDowngrade bool `json:"allow_downgrade,omitempty"`
++
++	// ChannelPublishedAt is when the channel's statement this rollout started from was
++	// published, by its signature: only a later one can withdraw the target (#2619).
++	// Zero for a named version, and for a rollout recorded before v0.93.
++	ChannelPublishedAt time.Time `json:"channel_published_at,omitzero"`
++
++	// WithdrawnTo is the release the channel went back to, once that proved the target
++	// withdrawn: from then on no further host takes it, whatever the channel says.
++	WithdrawnTo string `json:"withdrawn_to,omitempty"`
+ }
+ 
+ // DefaultPolicy is one host at a time, stopping after one failure.
+@@ -932,6 +941,93 @@ func (s *Store) History(ctx context.Context, limit int) ([]Rollout, error) {
+ 	return out, err
+ }
+ 
++// withdrawnAlertRule is the rule a withdrawal's notices are owed under: no rule of
++// server.alerts names it, so every destination is told.
++const withdrawnAlertRule = "rollout"
++
++// recordWithdrawn writes an open rollout's policy as r holds it and owes the notices of
++// it, in one transaction. One no longer open is ErrNoRollout and owes nothing: a person
++// may have ended it while the channel was being asked.
++func (s *Store) recordWithdrawn(ctx context.Context, r *Rollout, notices []Notice) error {
++	policy, err := json.Marshal(r.Policy)
++	if err != nil {
++		return fmt.Errorf("rollout: render the policy: %w", err)
++	}
++
++	return s.db.Tx(ctx, func(tx *sql.Tx) error {
++		q := state.WriteQueries(tx)
++
++		open, err := readOpen(ctx, q)
++		if err == nil && open.ID != r.ID {
++			err = ErrNoRollout
++		}
++		if err != nil {
++			return fmt.Errorf("rollout: record that %s was withdrawn: %w", r.ID, err)
++		}
++
++		if err := q.WriteRolloutPolicy(ctx, ledgerdb.WriteRolloutPolicyParams{
++			Policy: string(policy), ID: r.ID, ExpectState: StateOpen}); err != nil {
++			return fmt.Errorf("rollout: record that %s was withdrawn: %w", r.ID, err)
++		}
++
++		return oweWithdrawn(ctx, q, r.ID, notices, ts(s.now()))
++	})
++}
++
++// oweWithdrawn owes each destination its notice of a withdrawn rollout.
++func oweWithdrawn(ctx context.Context, q state.WriteOps, rolloutID string, notices []Notice, at string) error {
++	for _, n := range notices {
++		id, err := newID()
++		if err != nil {
++			return err
++		}
++
++		// ITS ID WHERE A JOB'S NOTICE HAS ITS LEASE: no job has it, so nobody reading
++		// notices by a repository is shown it.
++		if err := q.InsertAlertNotice(ctx, ledgerdb.InsertAlertNoticeParams{ID: id,
++			RuleName: withdrawnAlertRule, Destination: n.Destination, LeaseID: rolloutID,
++			AlertCondition: n.Condition, Payload: string(n.Payload), NextAt: at, CreatedAt: at}); err != nil {
++			return fmt.Errorf("rollout: owe %s a notice that %s was withdrawn: %w", n.Destination, rolloutID, err)
++		}
++	}
++
++	return nil
++}
++
++// endWithdrawn aborts a rollout and owes the notices of it in one transaction, and
++// answers false, owing nothing, for one that is no longer open.
++func (s *Store) endWithdrawn(ctx context.Context, rolloutID, reason string, notices []Notice) (bool, error) {
++	ended := false
++
++	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
++		ended = false
++		q, at := state.WriteQueries(tx), ts(s.now())
++
++		open, err := readOpen(ctx, q)
++		if errors.Is(err, ErrNoRollout) || (err == nil && open.ID != rolloutID) {
++			return nil
++		}
++		if err != nil {
++			return err
++		}
++
++		if err := q.FinishRollout(ctx, ledgerdb.FinishRolloutParams{State: StateAborted, FinishedAt: at,
++			TerminalReason: reason, ID: rolloutID, ExpectState: StateOpen}); err != nil {
++			return fmt.Errorf("rollout: end %s, whose release was withdrawn: %w", rolloutID, err)
++		}
++
++		if err := oweWithdrawn(ctx, q, rolloutID, notices, at); err != nil {
++			return err
++		}
++
++		ended = true
++
++		return nil
++	})
++
++	return ended && err == nil, err
++}
++
+ // readOpen reads the one rollout that is running.
+ //
+ // ABSENCE IS READ FROM THE ERROR, never from the value: a :one query returns a
+diff --git a/internal/state/ledgerdb/rollouts.sql.go b/internal/state/ledgerdb/rollouts.sql.go
+index dadc082b9..fd1e0b91c 100644
+--- a/internal/state/ledgerdb/rollouts.sql.go
++++ b/internal/state/ledgerdb/rollouts.sql.go
+@@ -469,3 +469,19 @@ func (q *Queries) ReadRolloutNodeProgress(ctx context.Context, arg ReadRolloutNo
+ 	err := row.Scan(&i.Phase, &i.Attempts)
+ 	return i, err
+ }
++
++const writeRolloutPolicy = `-- name: WriteRolloutPolicy :exec
++UPDATE rollouts SET policy = $1 WHERE id = $2 AND state = $3
++`
++
++type WriteRolloutPolicyParams struct {
++	Policy      string
++	ID          string
++	ExpectState string
++}
++
++// Record what was learned of a rollout's target, on one that is still open.
++func (q *Queries) WriteRolloutPolicy(ctx context.Context, arg WriteRolloutPolicyParams) error {
++	_, err := q.db.ExecContext(ctx, writeRolloutPolicy, arg.Policy, arg.ID, arg.ExpectState)
++	return err
++}
+diff --git a/internal/state/queries/rollouts.sql b/internal/state/queries/rollouts.sql
+index fc9dd89a0..bf1914d22 100644
+--- a/internal/state/queries/rollouts.sql
++++ b/internal/state/queries/rollouts.sql
+@@ -83,6 +83,10 @@ SELECT controller_phase FROM rollouts WHERE id = @id;
+ UPDATE rollouts SET controller_phase = @controller_phase
+  WHERE id = @id AND controller_phase = @expect_phase;
+ 
++-- name: WriteRolloutPolicy :exec
++-- Record what was learned of a rollout's target, on one that is still open.
++UPDATE rollouts SET policy = @policy WHERE id = @id AND state = @expect_state;
++
+ -- name: FinishRollout :exec
+ -- Close a rollout, refusing one that is no longer open.
+ UPDATE rollouts
+diff --git a/internal/state/queryset.go b/internal/state/queryset.go
+index 1a4398293..1c72a692c 100644
+--- a/internal/state/queryset.go
++++ b/internal/state/queryset.go
+@@ -687,6 +687,7 @@ type WriteOps interface {
+ 	DeleteScaleSet(ctx context.Context, arg ledgerdb.DeleteScaleSetParams) error
+ 	ExpireLease(ctx context.Context, arg ledgerdb.ExpireLeaseParams) error
+ 	FenceQuarantinedLease(ctx context.Context, arg ledgerdb.FenceQuarantinedLeaseParams) error
++	WriteRolloutPolicy(ctx context.Context, arg ledgerdb.WriteRolloutPolicyParams) error
+ 	FinishRollout(ctx context.Context, arg ledgerdb.FinishRolloutParams) error
+ 	ForgetEveryNode(ctx context.Context) error
+ 	HeartbeatLease(ctx context.Context, arg ledgerdb.HeartbeatLeaseParams) error

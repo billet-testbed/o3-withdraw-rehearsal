@@ -1,0 +1,228 @@
+name: Release
+
+# Two ways in, and the second exists to avoid a secret.
+#
+#   • a v* tag pushed by a human — a hotfix tagged on a release branch
+#   • called by cut-release.yml, which creates the tag itself
+#
+# A ref pushed with the default GITHUB_TOKEN does NOT trigger another workflow;
+# that is GitHub's recursion guard, and it is why a "cut a release" button
+# usually needs a PAT or a GitHub App to push with. Calling this workflow
+# directly sidesteps it: a workflow_call is not an event, so the guard never
+# applies and billet needs no repository secrets at all.
+on:
+  push:
+    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to build.
+        required: true
+        type: string
+      # Set by withdraw-release.yml alone. It builds nothing: it points the channel
+      # back at `tag`, here because this workflow is the only signer a deployment
+      # accepts (#2611).
+      withdraw:
+        description: The release to withdraw, going back to `tag`. Empty to build `tag`.
+        required: false
+        type: string
+      reason:
+        description: Why it is withdrawn.
+        required: false
+        type: string
+      confirm:
+        description: The line the withdrawal's preview printed.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish
+    # ONLY WHEN THIS REPOSITORY IS THE ONE RUNNING IT. A reusable workflow can be
+    # called from any repository, and the certificate cosign obtains names the
+    # CALLED workflow under its own ref: a foreign caller would be issued
+    # `release.yml@refs/heads/main`, the exact identity every deployment trusts,
+    # over whatever source that caller checked out. The job never runs there,
+    # so no token is minted and no certificate exists to present. The other half
+    # of the guard pins the source repository extension in the verifier, including
+    # when an older tagged copy of this workflow lacks the caller guard.
+    if: github.repository == 'billet-testbed/o3-withdraw-rehearsal' && !inputs.withdraw
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      # Creating the GitHub Release and uploading its archives.
+      attestations: read
+      contents: write
+      # SIGNING THE MANIFEST, KEYLESSLY. cosign exchanges this OIDC token for a
+      # short-lived Fulcio certificate, so billet holds no signing key: there is
+      # nothing to rotate, nothing to leak, and the certificate's SAN names the
+      # workflow that requested it — which is what internal/releasesource pins
+      # against rather than pinning a public key it would then have to distribute.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The TAG, whichever way we got here. When called, the caller has just
+          # created it on a release branch and the workflow files come from the
+          # calling commit — so the ref has to be named explicitly or this builds
+          # the caller's branch instead.
+          ref: ${{ inputs.tag || github.ref }}
+          # GoReleaser reads the tag history to work out the version and the
+          # changelog. A shallow clone gives it neither.
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # BEFORE GORELEASER, because GoReleaser is what runs it. The manifest has
+      # to be signed and published as part of the release rather than added
+      # afterwards: release immutability freezes the assets the moment the
+      # release is published, so `gh release upload` after the fact would be
+      # refused — correctly, and by the property this pipeline exists to have.
+      # @v3 BECAUSE THERE IS NO @v4 REF TO RESOLVE. cosign-installer publishes
+      # v4.x RELEASES but its moving major tags stop at v3 -- `git ls-remote` shows
+      # refs/tags/v2 and refs/tags/v3 and nothing else -- so `@v4` is not an older
+      # version, it is a ref that does not exist. Actions fails the whole dispatch
+      # resolving it, before any step runs, which is what broke the release button.
+      # guest-image.yml has always used @v3 and works. Pin an exact `v4.1.2` if a
+      # v4 installer is actually wanted; do not write `@v4`.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      # THE ROLLBACK TARGET IS THE NEWEST EXISTING RELEASE, and an absent one is a
+      # value rather than a failure: the first release billet publishes has
+      # nothing behind it, and refusing that would mean no release could ever be
+      # the first.
+      #
+      # COMPUTED HERE rather than inside the manifest builder, because it is a
+      # fact about the repository's tags rather than about the build.
+      - name: Work out the rollback target
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          # `|| true` ON THE PIPELINE, not on grep alone: grep exits 1 when the
+          # only tag is this one, and under pipefail that aborts the step with no
+          # message rather than yielding the empty answer that case means.
+          rollback_to=$(git tag --list 'v*' --sort=-v:refname \
+            | grep -vFx "${RELEASE_TAG}" \
+            | head -n 1 || true)
+
+          printf 'BILLET_ROLLBACK_TO=%s\n' "${rollback_to}" >> "$GITHUB_ENV"
+          printf 'rollback target: %s\n' "${rollback_to:-<none: this is the first release>}"
+
+      # REHEARSAL ONLY, down to GoReleaser: billet's own public source at one commit, with
+      # the change being rehearsed, built as one small package.
+      - uses: actions/checkout@v6
+        with:
+          repository: billet-dev/billet
+          ref: 291fe8b4bda978e1010bca298bd3c81b10c88047
+          path: src
+          persist-credentials: false
+
+      - name: Apply the change being rehearsed
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cp goreleaser.yaml "$RUNNER_TEMP/goreleaser.yaml"
+          git -C src apply --index ../change.patch
+          git -C src -c user.name=rehearsal -c user.email=rehearsal@example.invalid commit --quiet -m "$RELEASE_TAG"
+          git -C src -c user.name=rehearsal -c user.email=rehearsal@example.invalid tag -a "$RELEASE_TAG" -m "$RELEASE_TAG"
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "v2.17.1"
+          args: release --clean --config ${{ runner.temp }}/goreleaser.yaml
+          workdir: src
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ inputs.tag || github.ref_name }}
+          BILLET_ROLLBACK_TO: ${{ env.BILLET_ROLLBACK_TO }}
+          COSIGN_YES: "true"
+
+      # A workflow_call can build a maintained release branch whose tree predates
+      # this helper. Read it from the immutable commit that defined this job,
+      # never from moving main or from the release being verified.
+      - name: Check out release verification code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .billet-release-tools
+          sparse-checkout: scripts/verify-release-attestation.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Release immutability is a repository setting rather than workflow YAML.
+      # Failing here makes that external precondition part of every release gate:
+      # GitHub must have locked the tag and assets and issued their attestation.
+      - name: Verify immutable release attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: .billet-release-tools/scripts/verify-release-attestation.sh
+
+      # THE CHANNEL IS ADVANCED LAST, and only for a release this job has just
+      # proved immutable — which is the fact the statement asserts. Advancing it
+      # before the gate would point every deployment following `stable` at a
+      # release whose immutability nobody had checked, and the assertion in the
+      # signed statement would be a claim rather than a finding.
+      #
+      # A HOTFIX ON AN OLDER MINOR MUST NOT MOVE `stable` BACKWARDS. The channel
+      # names the newest release, so a v0.3.27 cut after v0.4.0 exists publishes
+      # its artifacts and leaves the pointer alone; deployments pinned to that
+      # series install it by exact version.
+      - name: Advance the stable channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: scripts/advance-release-channel.sh
+
+  withdraw:
+    name: Point the stable channel back
+    # Only in this repository, for the release job's reason, and only for a caller on
+    # main: another branch's workflow can call this one, and the checkout below would
+    # then be that branch's own copy of the checks.
+    if: github.repository == 'billet-testbed/o3-withdraw-rehearsal' && github.ref == 'refs/heads/main' && inputs.withdraw
+    # WAITS FOR A REVIEWER. withdraw-release.sh refuses before this job when the
+    # environment has none, since GitHub would then run it unasked.
+    environment: release-withdrawal
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      attestations: read
+      contents: write
+      id-token: write
+    steps:
+      # MAIN'S CODE, never the withdrawn release's or the one gone back to.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Withdraw it
+        env:
+          BAD: ${{ inputs.withdraw }}
+          GOOD: ${{ inputs.tag }}
+          REASON: ${{ inputs.reason }}
+          CONFIRM: ${{ inputs.confirm }}
+          WITHDRAW: "yes"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/withdraw-release.sh | tee -a "$GITHUB_STEP_SUMMARY"
