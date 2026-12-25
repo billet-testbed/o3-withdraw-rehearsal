@@ -1,0 +1,158 @@
+version: 2
+
+project_name: billet
+
+snapshot:
+  version_template: "0.0.0-SNAPSHOT-{{ .ShortCommit }}"
+
+
+builds:
+  - id: billet
+    main: ./cmd/billet
+    binary: billet
+    env:
+      - CGO_ENABLED=0
+    goos: [linux]
+    goarch: [amd64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/billet-dev/billet/internal/version.version={{.Version}}
+      - -X github.com/billet-dev/billet/internal/version.commit={{.FullCommit}}
+      - -X github.com/billet-dev/billet/internal/version.date={{.Date}}
+
+archives:
+  - id: billet
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+      - src: internal/notices/THIRD_PARTY_NOTICES
+        strip_parent: true
+      - billet.example.yaml
+      - deploy/sh.billet.node.plist
+      - deploy/sh.billet.server.plist
+
+nfpms:
+  - id: billet
+    package_name: billet
+    vendor: junioryono
+    homepage: https://github.com/billet-dev/billet
+    maintainer: junioryono <junioryono@users.noreply.github.com>
+    description: |-
+      Self-hosted GitHub Actions runners on your own hardware.
+      billet runs a control plane that talks to GitHub's scale-set API and
+      launches ephemeral runners on machines you own.
+    license: Apache-2.0
+    dependencies:
+      - e2fsprogs
+      - kmod
+    formats: [deb]
+    bindir: /usr/bin
+    contents:
+      - src: deploy/billet-server.service
+        dst: /usr/lib/systemd/system/billet-server.service
+      - src: deploy/billet-node.service
+        dst: /usr/lib/systemd/system/billet-node.service
+
+      - src: deploy/billet-gateway.service
+        dst: /usr/lib/systemd/system/billet-gateway.service
+      - src: deploy/billet-gateway.socket
+        dst: /usr/lib/systemd/system/billet-gateway.socket
+      - src: deploy/gateway.yaml
+        dst: /usr/share/billet/gateway.yaml
+
+      - src: deploy/billet-backup.service
+        dst: /usr/lib/systemd/system/billet-backup.service
+      - src: deploy/billet-backup.timer
+        dst: /usr/lib/systemd/system/billet-backup.timer
+      - src: deploy/billet-node-backup.service
+        dst: /usr/lib/systemd/system/billet-node-backup.service
+      - src: deploy/billet-node-backup.timer
+        dst: /usr/lib/systemd/system/billet-node-backup.timer
+
+      - src: deploy/billet-upgrade.service
+        dst: /usr/lib/systemd/system/billet-upgrade.service
+      - src: deploy/billet-upgrade.timer
+        dst: /usr/lib/systemd/system/billet-upgrade.timer
+      - src: deploy/billet-images-refresh.service
+        dst: /usr/lib/systemd/system/billet-images-refresh.service
+      - src: deploy/billet-images-refresh.timer
+        dst: /usr/lib/systemd/system/billet-images-refresh.timer
+      - src: deploy/billet-rbd.conf
+        dst: /usr/lib/modules-load.d/billet-rbd.conf
+
+      - src: deploy/billet-guest-disks.rules
+        dst: /usr/lib/udev/rules.d/59-billet-guest-disks.rules
+      - src: deploy/billet-guest-disks-dm.rules
+        dst: /usr/lib/udev/rules.d/12-billet-guest-disks-dm.rules
+
+      - src: deploy/billet-tmpfiles.conf
+        dst: /usr/lib/tmpfiles.d/billet.conf
+
+      - src: deploy/billet.yaml
+        dst: /usr/share/billet/billet.yaml
+
+      - src: deploy/needrestart.conf
+        dst: /usr/share/billet/needrestart.conf
+
+      - src: billet.example.yaml
+        dst: /usr/share/doc/billet/billet.example.yaml
+      - src: README.md
+        dst: /usr/share/doc/billet/README.md
+      - src: LICENSE
+        dst: /usr/share/doc/billet/LICENSE
+      - src: internal/notices/THIRD_PARTY_NOTICES
+        dst: /usr/share/doc/billet/THIRD_PARTY_NOTICES
+
+      - dst: /etc/billet
+        type: dir
+        file_info:
+          mode: 0750
+
+
+    scripts:
+      postinstall: deploy/scripts/postinstall.sh
+      preremove: deploy/scripts/preremove.sh
+      postremove: deploy/scripts/postremove.sh
+
+    deb:
+      lintian_overrides:
+        - systemd-service-file-missing-install-key
+
+checksum:
+  name_template: "checksums.txt"
+
+signs:
+  - id: release-manifest
+    artifacts: checksum
+    cmd: sh
+    args:
+      - "-c"
+      - >-
+        go run ./scripts/mkreleasemanifest
+        --dist dist
+        --version {{ if .IsSnapshot }}v0.0.0{{ else }}{{ .Tag }}{{ end }}
+        --commit {{ .FullCommit }}
+        --rollback-to "${BILLET_ROLLBACK_TO:-}"
+        --out dist/release-manifest.json
+        {{ if not .IsSnapshot }}&& cosign sign-blob --yes --new-bundle-format
+        --bundle dist/release-manifest.sigstore.json
+        dist/release-manifest.json{{ end }}
+    signature: release-manifest.sigstore.json
+    output: false
+
+changelog:
+  disable: true
+
+release:
+  github:
+    owner: billet-testbed
+    name: o3-withdraw-rehearsal
+  draft: false
+  prerelease: auto
+  extra_files:
+    - glob: dist/release-manifest.json
+  header: |
+    A test release that nobody should install. It exists to rehearse how billet withdraws a release.
