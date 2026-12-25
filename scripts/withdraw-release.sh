@@ -245,7 +245,6 @@ git push --quiet origin "$commit:refs/heads/$branch"
 
 # AFTER THE CHANNEL, which is what deployments follow. A run that stops here has already
 # withdrawn the release, and says so rather than reading as one that did nothing.
-fail "REHEARSAL FAULT: stopped between the channel and the latest release"
 gh release edit "$good" --repo "$repo" --latest >&2 ||
 	fail "$channel names $good, but GitHub still shows another release as the latest; run this again with the same two releases to finish"
 
