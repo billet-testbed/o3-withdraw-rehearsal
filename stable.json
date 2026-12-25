@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "channel": "stable",
+  "tag": "v1.0.0",
+  "manifest_sha256": "b3d467b38e6fe3d930f1669d26c27cb70781988946f313fe3b2df5450f9d26c1",
+  "published_at": "2026-12-25T09:43:03.668932485Z",
+  "expires_at": "2027-01-04T09:43:03.668932485Z",
+  "release_immutable": true
+}
