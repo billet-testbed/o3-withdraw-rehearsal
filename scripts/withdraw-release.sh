@@ -241,6 +241,7 @@ export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 export GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 commit=$(printf '%s\n\n%s\n' "$subject" "$reason" |
 	git commit-tree "$tree" -p "$tip")
+fail "REHEARSAL FAULT: stopped between the signature and the push"
 git push --quiet origin "$commit:refs/heads/$branch"
 
 # AFTER THE CHANNEL, which is what deployments follow. A run that stops here has already
